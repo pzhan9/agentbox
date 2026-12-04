@@ -22,6 +22,7 @@ from agentbox.actors.connector import (
     WorkerConnectionError,
 )
 from agentbox.actors.container import (
+    ApptainerCgroupOptions,
     ApptainerNotFoundError,
     ApptainerOptions,
     BindMount,
@@ -47,6 +48,7 @@ from agentbox.actors.target import ExecutionTarget
 
 __all__ = [
     "AgentBoxManager",
+    "ApptainerCgroupOptions",
     "ApptainerNotFoundError",
     "ApptainerOptions",
     "BindMount",

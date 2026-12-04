@@ -20,6 +20,7 @@ from importlib.metadata import PackageNotFoundError, version
 # single home.  All imports must follow ensure_short_tmpdir() above (noqa E402).
 from agentbox.actors import (
     AgentBoxManager,  # noqa: E402
+    ApptainerCgroupOptions,
     ApptainerNotFoundError,
     ApptainerOptions,
     await_for_pool,
@@ -71,6 +72,7 @@ __version__ = _get_version()
 __all__ = [
     "__version__",
     "AgentBoxManager",
+    "ApptainerCgroupOptions",
     "ApptainerNotFoundError",
     "ApptainerOptions",
     "BindMount",

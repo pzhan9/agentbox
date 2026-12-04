@@ -181,6 +181,13 @@ class SlurmArrayChunk:
         # must NOT include a leading dot or separator.
         # Result: /tmp/${USER}/monarch_log_task_${SLURM_ARRAY_TASK_ID}.log
         lines.append('export MONARCH_LOG_SUFFIX="task_${SLURM_ARRAY_TASK_ID}"')
+        # Ask the cgroup delegation SPANK plugin, where installed, to hand the
+        # worker step a writable cgroup subtree, so containers can get their own
+        # memory and CPU limits (ApptainerCgroupOptions). Sites without the
+        # plugin ignore the variable. The environment form is the plugin's
+        # documented opt-in and, unlike its --cgroup-delegate flag, does not need
+        # the plugin loaded by the srun client.
+        lines.append("export SLURM_CGROUP_DELEGATE=1")
         extra_srun_args = self.allocation.extra_srun_args
         whole_node_srun_args: tuple[str, ...] = ()
         if self.allocation.whole_node:

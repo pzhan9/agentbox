@@ -13,7 +13,7 @@ Machine (worker host, Monarch)
   └── Container (Apptainer instance)
         ├── image: SIF path or OCI reference (docker://...)
         ├── explicit env, bind mounts, cwd
-        ├── ApptainerOptions: isolation, GPUs, overlays, network
+        ├── ApptainerOptions: isolation, GPUs, overlays, network, cgroup
         └── private staging directory for file transfer
 ```
 
@@ -40,6 +40,28 @@ filesystems are read-only.
 The exact command construction and validation live in
 [`container.py`](../src/agentbox/actors/container.py) and are covered by
 [`tests/test_external_container.py`](../tests/test_external_container.py).
+
+## Resource limits
+
+Containers on one worker share its CPUs and memory unless they get their own
+cgroup. `ApptainerOptions(cgroup=ApptainerCgroupOptions(memory="3G", cpus=1))`
+creates a cgroup v2 group for the container, writes the limits to it
+(`memory.max`, `memory.swap.max`, `cpu.max`), and runs the instance and every
+`exec` (`run`, `spawn`, `upload`, `download`) inside it. When a container
+exceeds its memory limit the kernel OOM-kills processes in that container
+only. `stop` kills whatever is left in the group and removes it.
+
+AgentBox writes the limits itself, so neither root nor a systemd user manager
+is needed, but the worker must run in a writable, delegated cgroup subtree
+that offers the controllers the limits use (`memory`, `cpu`). On Slurm with
+the cgroup delegation SPANK plugin, a step launched with
+`SLURM_CGROUP_DELEGATE=1` (or `srun --cgroup-delegate`) gets such a subtree,
+announced in `SLURM_CGROUP_DELEGATED_DIR`; AgentBox's Slurm resource manager
+sets the variable for its workers. Apptainer's own `--memory`/`--cpus` flags
+are not used: rootless, they need systemd running as init, which compute nodes
+often lack. Without a delegated root, starting a container with cgroup limits
+fails with an error that says so. The tests live in
+[`tests/test_container_cgroup.py`](../tests/test_container_cgroup.py).
 
 ## Files
 

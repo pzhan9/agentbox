@@ -119,6 +119,22 @@ class TestSubmit:
 
     @patch("agentbox.actors.resource_managers.slurm_array.scrubbed_slurm_env")
     @patch("subprocess.run")
+    def test_submit_script_requests_cgroup_delegation(self, mock_run, _mock_ctx):
+        mock_run.return_value = MagicMock(stdout="12345\n", returncode=0)
+
+        SlurmArrayChunk(
+            chunk_size=1, max_parallel=1, port_server_addr=_PORT_SERVER
+        ).submit()
+
+        script = mock_run.call_args.kwargs["input"]
+        lines = script.splitlines()
+        delegate = lines.index("export SLURM_CGROUP_DELEGATE=1")
+        assert delegate < next(
+            i for i, line in enumerate(lines) if line.startswith("srun")
+        )
+
+    @patch("agentbox.actors.resource_managers.slurm_array.scrubbed_slurm_env")
+    @patch("subprocess.run")
     def test_submit_script_with_qos_and_account(self, mock_run, _mock_ctx):
         mock_run.return_value = MagicMock(stdout="12345\n", returncode=0)
 

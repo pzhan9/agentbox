@@ -25,7 +25,9 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import math
 import os
+import re
 import shlex
 import tempfile
 import time
@@ -171,6 +173,109 @@ def _format_apptainer_command_for_log(cmd: list[str]) -> str:
     return shlex.join(redacted)
 
 
+_CGROUP_ROOT = "/sys/fs/cgroup"
+_CGROUP_CPU_PERIOD_US = 100_000
+# Seconds to wait for processes to exit after ``cgroup.kill`` before giving up
+# on removing a container's cgroup.
+_CGROUP_REMOVE_TIMEOUT = 5.0
+_CGROUP_SIZE_RE = re.compile(
+    r"^\s*(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>[kmgtpe]?)(?:i?b)?\s*$",
+    re.IGNORECASE,
+)
+_CGROUP_SIZE_POWERS = {"": 0, "k": 1, "m": 2, "g": 3, "t": 4, "p": 5, "e": 6}
+
+
+def _parse_cgroup_size(value: str, *, option: str) -> int:
+    """Parse an Apptainer-style size (``512M``, ``2GiB``, bytes) to a byte count."""
+    match = _CGROUP_SIZE_RE.fullmatch(value)
+    if match is None:
+        raise ValueError(
+            f"{option} must be a byte count or binary size such as '512M': {value!r}"
+        )
+    power = _CGROUP_SIZE_POWERS[match.group("unit").lower()]
+    size = float(match.group("value")) * 1024**power
+    if size < 1 or size != int(size):
+        raise ValueError(f"{option} must resolve to a positive whole byte count")
+    return int(size)
+
+
+@dataclasses.dataclass(frozen=True)
+class ApptainerCgroupOptions:
+    """Per-container cgroup v2 limits under a scheduler-delegated cgroup root.
+
+    AgentBox creates one cgroup per container beneath the worker's delegated
+    cgroup root, writes the limits to it directly, and moves the instance and
+    every command run in it there. No systemd and no root are needed, but the
+    worker must run in a writable delegated root: on Slurm, launch the worker
+    step with ``SLURM_CGROUP_DELEGATE=1`` (the cgroup delegation SPANK plugin
+    then exports ``SLURM_CGROUP_DELEGATED_DIR``). AgentBox's Slurm resource
+    manager does this for its workers. The root must offer every controller
+    the limits need: ``cpu`` for ``cpus``, ``memory`` for the memory limits.
+
+    Args:
+        memory: Memory limit as a byte count or binary size (``"3G"``,
+            ``"512MiB"``). Written to ``memory.max``; the kernel OOM-kills
+            processes in the container when it is exceeded.
+        memory_swap: Memory plus swap limit, following the Docker convention
+            (``"-1"`` for unlimited swap). Requires ``memory``. Set it equal to
+            ``memory`` to forbid swap.
+        cpus: CPU limit in cores, possibly fractional. Written to ``cpu.max``.
+    """
+
+    memory: str | None = None
+    memory_swap: str | None = None
+    cpus: float | None = None
+
+    def __post_init__(self) -> None:
+        memory = (
+            None
+            if self.memory is None
+            else _parse_cgroup_size(self.memory, option="memory")
+        )
+        if self.memory_swap is not None and self.memory_swap.strip() != "-1":
+            if memory is None:
+                raise ValueError("memory_swap requires memory")
+            swap = _parse_cgroup_size(self.memory_swap, option="memory_swap")
+            if swap < memory:
+                raise ValueError("memory_swap cannot be smaller than memory")
+        elif self.memory_swap is not None and memory is None:
+            raise ValueError("memory_swap requires memory")
+        if self.cpus is not None and (
+            isinstance(self.cpus, bool)
+            or not math.isfinite(float(self.cpus))
+            or self.cpus <= 0
+        ):
+            raise ValueError("cpus must be a finite number greater than zero")
+
+    def required_controllers(self) -> tuple[str, ...]:
+        """Controllers the delegated root must enable for these limits."""
+        required: list[str] = []
+        if self.cpus is not None:
+            required.append("cpu")
+        if self.memory is not None:
+            required.append("memory")
+        return tuple(required)
+
+    def limit_files(self) -> dict[str, str]:
+        """Map cgroup v2 interface files to the values to write."""
+        files: dict[str, str] = {}
+        if self.cpus is not None:
+            quota = max(1, math.ceil(float(self.cpus) * _CGROUP_CPU_PERIOD_US))
+            files["cpu.max"] = f"{quota} {_CGROUP_CPU_PERIOD_US}"
+        if self.memory is not None:
+            memory = _parse_cgroup_size(self.memory, option="memory")
+            files["memory.max"] = str(memory)
+            if self.memory_swap is not None:
+                if self.memory_swap.strip() == "-1":
+                    files["memory.swap.max"] = "max"
+                else:
+                    total = _parse_cgroup_size(self.memory_swap, option="memory_swap")
+                    # The Docker convention counts memory+swap; cgroup v2
+                    # stores swap alone.
+                    files["memory.swap.max"] = str(total - memory)
+        return files
+
+
 @dataclasses.dataclass
 class ApptainerOptions:
     """Named options for Apptainer container execution.
@@ -204,6 +309,9 @@ class ApptainerOptions:
         writable: Pass ``--writable`` to modify an overlay embedded in the SIF.
             Mutually exclusive with ``writable_tmpfs``; when both are set
             ``writable`` takes precedence.
+        cgroup: Per-container memory and CPU limits under a scheduler-delegated
+            cgroup root; see :class:`ApptainerCgroupOptions`. Applied by
+            AgentBox on the worker, not passed to Apptainer as flags.
         extra_args: Raw extra arguments appended after all named flags.
     """
 
@@ -238,6 +346,9 @@ class ApptainerOptions:
     # when both are set (Apptainer ignores ``--writable-tmpfs`` with ``--writable``).
     # Like ``overlay``, only passed to ``instance start``, not to ``exec``.
     writable: bool = False
+
+    # Per-container cgroup limits, managed by AgentBox on the worker.
+    cgroup: ApptainerCgroupOptions | None = None
 
     # Escape hatch
     extra_args: list[str] = dataclasses.field(default_factory=list)
@@ -406,6 +517,169 @@ def _build_start_cmd(
     return cmd
 
 
+# Per-container cgroups (worker side). A container's cgroup is
+# ``<delegated root>/<name>``, which holds its limits; its processes live in
+# the ``init.scope`` leaf beneath it, so the limits apply to all of them while
+# the parent stays free to enable controllers for nested use.
+
+
+def _current_cgroup_dir() -> str | None:
+    """Return this process's cgroup v2 directory, or None without cgroup v2."""
+    try:
+        with open("/proc/self/cgroup") as f:
+            membership = f.read()
+    except OSError:
+        return None
+    for line in membership.splitlines():
+        if line.startswith("0::"):
+            relative = line[3:].strip().lstrip("/")
+            return os.path.normpath(os.path.join(_CGROUP_ROOT, relative))
+    return None
+
+
+def _delegated_cgroup_root() -> str:
+    """Return the writable cgroup root delegated to this worker.
+
+    Uses ``SLURM_CGROUP_DELEGATED_DIR`` when the Slurm delegation plugin sets
+    it, and otherwise the parent of a worker already placed in ``init.scope``
+    (the systemd/SPANK delegation layout). Never guesses from an arbitrary
+    task cgroup: its parent belongs to the scheduler.
+    """
+    current = _current_cgroup_dir()
+    if current is None:
+        raise RuntimeError(
+            "cgroup limits need Linux cgroup v2; this worker has no cgroup v2 "
+            "membership in /proc/self/cgroup"
+        )
+    configured = os.environ.get("SLURM_CGROUP_DELEGATED_DIR")
+    if configured:
+        root = os.path.normpath(configured)
+        if not (
+            os.path.isabs(root)
+            and os.path.commonpath((_CGROUP_ROOT, root)) == _CGROUP_ROOT
+            and os.path.commonpath((root, current)) == root
+        ):
+            raise RuntimeError(
+                f"SLURM_CGROUP_DELEGATED_DIR={configured!r} does not contain this "
+                f"worker's cgroup {current!r}"
+            )
+    elif os.path.basename(current) == "init.scope":
+        root = os.path.dirname(current)
+    else:
+        raise RuntimeError(
+            "cgroup limits need a scheduler-delegated cgroup root, but this "
+            f"worker's cgroup {current!r} is not delegated. On Slurm, launch the "
+            "worker step with SLURM_CGROUP_DELEGATE=1."
+        )
+    if not os.access(root, os.W_OK):
+        raise RuntimeError(f"delegated cgroup root {root!r} is not writable")
+    return root
+
+
+def _enable_cgroup_controllers(root: str, required: tuple[str, ...]) -> None:
+    """Enable *required* controllers for children of *root*, or raise."""
+    if not required:
+        return
+    with open(os.path.join(root, "cgroup.controllers")) as f:
+        available = set(f.read().split())
+    missing = [c for c in required if c not in available]
+    if missing:
+        raise RuntimeError(
+            f"cgroup controllers {', '.join(missing)} are not available at {root!r} "
+            f"(available: {', '.join(sorted(available)) or 'none'})"
+        )
+    subtree = os.path.join(root, "cgroup.subtree_control")
+    with open(subtree) as f:
+        enabled = set(f.read().split())
+    for controller in required:
+        if controller in enabled:
+            continue
+        try:
+            with open(subtree, "w") as f:
+                f.write(f"+{controller}\n")
+        except OSError as error:
+            raise RuntimeError(
+                f"cannot enable cgroup controller {controller!r} at {root!r}: {error}"
+            ) from error
+
+
+def _create_container_cgroup(name: str, cgroup: ApptainerCgroupOptions) -> str:
+    """Create the container's cgroup with its limits and return its process leaf."""
+    root = _delegated_cgroup_root()
+    _enable_cgroup_controllers(root, cgroup.required_controllers())
+    path = os.path.join(root, name)
+    try:
+        os.mkdir(path)
+    except FileExistsError:
+        raise RuntimeError(f"cgroup {path!r} already exists") from None
+    try:
+        for filename, value in cgroup.limit_files().items():
+            try:
+                with open(os.path.join(path, filename), "w") as f:
+                    f.write(f"{value}\n")
+            except OSError as error:
+                raise RuntimeError(
+                    f"cannot set cgroup limit {filename}={value!r} at {path!r}: {error}"
+                ) from error
+        leaf = os.path.join(path, "init.scope")
+        os.mkdir(leaf)
+    except BaseException:
+        _remove_container_cgroup(path, timeout=0)
+        raise
+    return leaf
+
+
+def _remove_container_cgroup(
+    path: str, timeout: float = _CGROUP_REMOVE_TIMEOUT
+) -> None:
+    """Kill everything left in a container's cgroup and remove it (best effort).
+
+    *path* is the container's cgroup or its ``init.scope`` leaf.
+    """
+    if os.path.basename(path) == "init.scope":
+        path = os.path.dirname(path)
+    if not os.path.isdir(path):
+        return
+    try:
+        # Processes the instance stop left behind (e.g. detached from an exec).
+        with open(os.path.join(path, "cgroup.kill"), "w") as f:
+            f.write("1\n")
+    except OSError:
+        logger.debug("cgroup.kill failed for %s", path, exc_info=True)
+    deadline = time.monotonic() + timeout
+    while True:
+        directories = [path]
+        for parent, children, _ in os.walk(path):
+            directories.extend(os.path.join(parent, child) for child in children)
+        try:
+            # Children first; a cgroup can only be removed once empty.
+            for directory in sorted(directories, key=len, reverse=True):
+                os.rmdir(directory)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                logger.warning("Unable to remove cgroup %s", path, exc_info=True)
+                return
+            time.sleep(0.05)
+
+
+def _wrap_in_cgroup(cmd: list[str], leaf: str) -> list[str]:
+    """Run *cmd* inside the cgroup leaf *leaf* on the worker.
+
+    A launched process starts in the worker's cgroup. The shell moves only
+    itself into the container's leaf, then becomes *cmd*, so everything the
+    command starts inherits the container's limits.
+    """
+    script = (
+        'echo $$ > "$1/cgroup.procs" || '
+        '{ echo "agentbox: cannot enter cgroup $1" >&2; exit 125; }; '
+        'shift; exec "$@"'
+    )
+    return ["sh", "-c", script, "agentbox-cgroup", leaf, *cmd]
+
+
 class _ContainerActor(Actor):
     """Monarch actor that manages an Apptainer instance on a remote compute node.
 
@@ -423,7 +697,9 @@ class _ContainerActor(Actor):
         binds: list[str],
         timeout: float | None = None,
         apptainer_config_path: str | None = None,
-    ) -> None:
+        cgroup: ApptainerCgroupOptions | None = None,
+        cgroup_name: str | None = None,
+    ) -> str | None:
         """Start an Apptainer instance on the remote node.
 
         Args:
@@ -433,10 +709,14 @@ class _ContainerActor(Actor):
             env: Variables explicitly injected into the container via ``--env``.
             binds: Bind-mount specifications passed via ``--bind``.
             apptainer_config_path: Config file path on the remote worker.
-        """
-        import subprocess as _sp
-        import time as _time
+            cgroup: Limits for a per-container cgroup under the worker's
+                delegated cgroup root.
+            cgroup_name: Name of that cgroup; required with *cgroup*.
 
+        Returns:
+            The cgroup leaf holding the instance, which every ``exec`` must
+            enter, or ``None`` without *cgroup*.
+        """
         cmd = _build_start_cmd(
             image,
             name,
@@ -445,6 +725,31 @@ class _ContainerActor(Actor):
             binds,
             apptainer_config_path=apptainer_config_path,
         )
+        leaf: str | None = None
+        if cgroup is not None:
+            if cgroup_name is None:
+                raise ValueError("cgroup_name is required with cgroup")
+            leaf = _create_container_cgroup(cgroup_name, cgroup)
+            cmd = _wrap_in_cgroup(cmd, leaf)
+        try:
+            _ContainerActor._run_start(cmd, name, timeout, apptainer_config_path)
+        except BaseException:
+            if leaf is not None:
+                _remove_container_cgroup(leaf)
+            raise
+        return leaf
+
+    @staticmethod
+    def _run_start(
+        cmd: list[str],
+        name: str,
+        timeout: float | None,
+        apptainer_config_path: str | None,
+    ) -> None:
+        """Run ``apptainer instance start`` and translate its failures."""
+        import subprocess as _sp
+        import time as _time
+
         logger.info(
             "Container phase started phase=boot instance=%s "
             "timeout_seconds=%s command=%s",
@@ -538,8 +843,14 @@ class _ContainerActor(Actor):
         self,
         name: str,
         apptainer_config_path: str | None = None,
+        cgroup_path: str | None = None,
     ) -> None:
-        """Stop an instance and wait until it is no longer listed."""
+        """Stop an instance and wait until it is no longer listed.
+
+        Once it is gone, kill anything left in its cgroup (*cgroup_path*, as
+        returned by :meth:`start_instance`) and remove the cgroup. A stop that
+        fails keeps the cgroup for the retry.
+        """
         import json as _json
         import subprocess as _sp
 
@@ -615,6 +926,8 @@ class _ContainerActor(Actor):
                             stopped.returncode,
                             _subprocess_output_text(stopped.stderr),
                         )
+                    if cgroup_path is not None:
+                        _remove_container_cgroup(cgroup_path)
                     return
 
             time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
@@ -682,6 +995,8 @@ class Container(ExecutionTarget):
 
     **Isolation.** :class:`ApptainerOptions` defaults to ``--containall`` and
     ``--no-home``; set ``network="none"`` for a loopback-only network.
+    ``ApptainerOptions(cgroup=ApptainerCgroupOptions(...))`` caps the memory
+    and CPU of the instance and every command run in it.
 
     **Files.** :meth:`start` binds a private worker-side staging directory at
     the same path inside the container; uploads and downloads move through it.
@@ -756,6 +1071,9 @@ class Container(ExecutionTarget):
         self._cwd_dir: str | None = None  # worker-side tmpdir bound to self._cwd
         self._running = False
         self._start_timeout = start_timeout
+        # Worker-side cgroup leaf holding the instance (see ApptainerOptions.cgroup).
+        self._cgroup_name = f"agentbox-{self._instance_name}-{uuid.uuid4().hex[:6]}"
+        self._cgroup_path: str | None = None
 
         # Lazily spawned actor on first start().
         self._actor_mesh: ActorMesh[_ContainerActor] | None = None
@@ -823,7 +1141,7 @@ class Container(ExecutionTarget):
             _format_apptainer_command_for_log(self._start_cmd(start_args)),
         )
 
-        actor.start_instance.choose(
+        leaf = actor.start_instance.choose(
             self._image,
             self._instance_name,
             start_args,
@@ -831,7 +1149,9 @@ class Container(ExecutionTarget):
             effective_binds,
             self._start_timeout,
             self._apptainer_config_path,
+            *self._cgroup_start_args(),
         ).get()
+        self._cgroup_path = leaf if self._options.cgroup is not None else None
         self._running = True
         self._register_with_machine()
 
@@ -858,7 +1178,7 @@ class Container(ExecutionTarget):
             _format_apptainer_command_for_log(self._start_cmd(start_args)),
         )
 
-        await actor.start_instance.choose(
+        leaf = await actor.start_instance.choose(
             self._image,
             self._instance_name,
             start_args,
@@ -866,9 +1186,21 @@ class Container(ExecutionTarget):
             effective_binds,
             self._start_timeout,
             self._apptainer_config_path,
+            *self._cgroup_start_args(),
         )
+        self._cgroup_path = leaf if self._options.cgroup is not None else None
         self._running = True
         self._register_with_machine()
+
+    def _cgroup_start_args(self) -> tuple[ApptainerCgroupOptions, str] | tuple[()]:
+        """Extra ``start_instance`` arguments when cgroup limits are requested."""
+        if self._options.cgroup is None:
+            return ()
+        return (self._options.cgroup, self._cgroup_name)
+
+    def _cgroup_stop_args(self) -> tuple[str] | tuple[()]:
+        """Extra ``stop_instance`` arguments for an instance in its own cgroup."""
+        return () if self._cgroup_path is None else (self._cgroup_path,)
 
     def _register_with_machine(self) -> None:
         # Releasing the Machine stops containers left running (see release()).
@@ -918,7 +1250,9 @@ class Container(ExecutionTarget):
             actor.stop_instance.choose(
                 self._instance_name,
                 self._apptainer_config_path,
+                *self._cgroup_stop_args(),
             ).get()
+            self._cgroup_path = None
             self._running = False
             self._unregister_from_machine()
 
@@ -966,7 +1300,9 @@ class Container(ExecutionTarget):
             await actor.stop_instance.choose(
                 self._instance_name,
                 self._apptainer_config_path,
+                *self._cgroup_stop_args(),
             )
+            self._cgroup_path = None
             self._running = False
             self._unregister_from_machine()
 
@@ -1027,6 +1363,9 @@ class Container(ExecutionTarget):
         # env/cwd apply inside the container via ``--env``/``--pwd``; the host
         # ``apptainer`` launcher keeps the worker's own environment.
         cmd = self._exec_prefix(env=env, cwd=cwd or self._cwd) + argv
+        if self._cgroup_path is not None:
+            # A new exec starts in the worker's cgroup, not the instance's.
+            cmd = _wrap_in_cgroup(cmd, self._cgroup_path)
         logger.debug(
             "Executing Apptainer command: %s", _format_apptainer_command_for_log(cmd)
         )
