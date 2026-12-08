@@ -36,7 +36,7 @@ as its own job or colocated on the generator hosts. See its [README](../rl/titan
 
 | Example | Needs | Focus |
 | --- | --- | --- |
-| [`rl/titan_rl`](../rl/titan_rl) | Slurm, Apptainer with fakeroot, TitanRL + Verifiers 0.4.1, GPUs | Per-rollout sandboxes with a private network |
+| [`rl/titan_rl`](../rl/titan_rl) | Slurm, Apptainer with fakeroot, TitanRL + Verifiers 0.4.1, GPUs | Per-rollout sandboxes with cgroup caps and a private network |
 
 [`ci`](../ci) holds the container smoke tests that CI runs
 against a cached SIF; pass `--local` to run them against

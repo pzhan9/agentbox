@@ -17,10 +17,11 @@
 #
 # Runs `python -m agentbox.applications.container_pool serve` on a small node:
 # it submits a Slurm array
-# of AgentBox workers, sets up every worker with rl.common.task_provisioner (prebuilt
-# SIFs, overlays, private networks), serves its REST API, and writes the service's URL and
-# token to SERVICE_FILE. RL jobs lease containers through it (AGENTBOX_CONTAINER_POOL_FILE for the
-# TitanRL recipes).
+# of AgentBox workers (with SLURM_CGROUP_DELEGATE=1, for per-box cgroups), sets up
+# every worker with rl.common.task_provisioner (prebuilt SIFs, overlays, cgroup caps,
+# private networks), serves its REST API, and writes the service's URL and token to
+# SERVICE_FILE. RL jobs lease containers through it
+# (AGENTBOX_CONTAINER_POOL_FILE for the TitanRL recipes).
 #
 # Usage (override any variable on the command line):
 #   sbatch --account=<acct> --qos=<qos> \

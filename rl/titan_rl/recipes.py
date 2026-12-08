@@ -47,6 +47,12 @@ Environment variables (recipes are zero-argument functions):
   ids, defaulting to ``local/tmax@v1`` and ``local/terminal-bench-2-0``.
 * ``AGENTBOX_HF_ASSETS``: smoke recipes' Qwen3.5-0.8B weights, defaulting to
   ``./assets/hf/Qwen3.5-0.8B``.
+* ``AGENTBOX_CGROUP``: ``0`` turns per-box cgroup caps off in colocated
+  recipes (e.g. a single host without cgroup delegation).
+
+Colocated Slurm recipes set ``SLURM_CGROUP_DELEGATE=1`` in the launcher's env,
+which TitanRL's ``SlurmLauncher`` exports to every host; that gives Monarch's
+worker step the delegated cgroup that per-box caps need.
 """
 
 from __future__ import annotations
@@ -109,6 +115,7 @@ def _with_agentbox(
             **base_fields,
             sif_dir=os.environ.get("AGENTBOX_SIF_DIR", ""),
             max_containers_per_host=max_containers_per_host,
+            cgroup=os.environ.get("AGENTBOX_CGROUP", "1") != "0",
         )
     return config
 
@@ -181,9 +188,10 @@ def _slurm(
     from torchtitan.rl.actors.monarch.launcher.base import MonarchControllerWithLauncher
     from torchtitan.rl.actors.monarch.launcher.slurm import SlurmLauncher
 
-    env: dict[str, str] = {}
+    env = {"SLURM_CGROUP_DELEGATE": "1"} if mode == "colocated" else {}
     for name in (
         "AGENTBOX_SIF_DIR",
+        "AGENTBOX_CGROUP",
         "AGENTBOX_CONTAINER_POOL_FILE",
         "AGENTBOX_HF_ASSETS",
         "AGENTBOX_TRAIN_DATASET",

@@ -28,7 +28,7 @@ import pytest
 from agentbox import ApptainerOptions
 from agentbox.applications.container_pool import ContainerSpec
 from rl.common import task_provisioner
-from rl.common.images import image_key, sif_path
+from rl.common.images import cgroup_options, image_key, sif_path
 
 IMAGE = "alexgshaw/fix-git:20251031"
 
@@ -41,14 +41,17 @@ class Result:
 
 
 class FakeMachine:
-    def __init__(self, arch: str = "aarch64") -> None:
+    def __init__(self, arch: str = "aarch64", cgroup_ok: bool = True) -> None:
         self.arch = arch
+        self.cgroup_ok = cgroup_ok
         self.commands: list[list[str]] = []
 
     async def arun(self, cmd: list[str], **kwargs: Any) -> Result:
         self.commands.append(cmd)
         if cmd == ["uname", "-m"]:
             return Result(stdout=f"{self.arch}\n")
+        if "SLURM_CGROUP_DELEGATED_DIR" in cmd[-1]:
+            return Result(returncode=0 if self.cgroup_ok else 1)
         return Result()
 
 
@@ -103,6 +106,13 @@ def test_image_helpers() -> None:
         image_key("docker://alexgshaw/fix-git:20251031") == "alexgshaw_fix-git_20251031"
     )
     assert sif_path("/s", "x86_64", "a/b:c") == Path("/s/x86_64/a_b_c.sif")
+    options = cgroup_options(1.0, 2.0, 1.5)
+    assert (options.memory, options.memory_swap, options.cpus) == (
+        "3072M",
+        "3072M",
+        1.0,
+    )
+    assert cgroup_options(None, None, 1.5).memory == "3072M"
 
 
 async def test_box_setup_lifecycle(sifs: Path) -> None:
@@ -120,6 +130,8 @@ async def test_box_setup_lifecycle(sifs: Path) -> None:
     assert result.workdir == "/app" and result.info["image_path"] == result.image
     options = result.options
     assert options is not None and options.fakeroot and options.network == "none"
+    assert options.cgroup is not None and options.cgroup.memory == "6144M"
+    assert options.cgroup.cpus == 2.0
     overlay = result.state["overlay"]
     assert options.overlay == [overlay]
     assert ["mkdir", "-p", overlay] in machine.commands
@@ -154,6 +166,18 @@ async def test_task_workdir_wins_and_missing_sif(sifs: Path) -> None:
     await lenient.setup_host(machine)  # type: ignore[arg-type]
     pulled = await lenient.prepare(machine, ContainerSpec(image="other:1"))  # type: ignore[arg-type]
     assert pulled.image == "docker://other:1" and pulled.workdir == "/"
+
+
+async def test_setup_host_needs_a_delegated_cgroup_root() -> None:
+    hooks = task_provisioner.TaskProvisioner(require_sif=False, private_network=False)
+    with pytest.raises(RuntimeError, match="SLURM_CGROUP_DELEGATE=1"):
+        await hooks.setup_host(FakeMachine(cgroup_ok=False))  # type: ignore[arg-type]
+    relaxed = task_provisioner.TaskProvisioner(
+        require_sif=False, private_network=False, cgroup=False
+    )
+    await relaxed.setup_host(FakeMachine(cgroup_ok=False))  # type: ignore[arg-type]
+    result = await relaxed.prepare(FakeMachine(), ContainerSpec(image=IMAGE))  # type: ignore[arg-type]
+    assert result.options.cgroup is None  # type: ignore[union-attr]
 
 
 def test_hooks_copy_per_host() -> None:

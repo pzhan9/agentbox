@@ -30,7 +30,7 @@ RL job (TitanRL controller = Monarch root client)
            └─ AgentBoxBackend: one box per rollout, leased over HTTP
 
 AgentBox container pool ([mode A] its own job | [mode B] in the RL job)
- └─ TaskProvisioner per host: prebuilt SIF, overlay, private network
+ └─ TaskProvisioner per host: prebuilt SIF, overlay, cgroup cap, private network
 ```
 
 | File | What it does |
@@ -43,6 +43,9 @@ AgentBox container pool ([mode A] its own job | [mode B] in the RL job)
 ## Prerequisites
 
 - A Slurm cluster with Apptainer and working `--fakeroot` on the AgentBox hosts.
+- Slurm cgroup v2 delegation for per-box caps (`SLURM_CGROUP_DELEGATE=1`). Without
+  it, set `AGENTBOX_CGROUP=0` (colocated recipes) or
+  `PROVISIONER_KWARGS='{"sif_dir": "...", "cgroup": false}'` (standalone service).
 - TitanRL's RL environment (`scripts/install_rl_env.sh` in torchtitan) with
   `torchmonarch==0.8.1`, `verifiers==0.4.1`, `harbor==0.24.0` and this repo installed.
 - Task images built with `rl/common/build_images.py` (see [`../README.md`](../README.md)).
@@ -72,6 +75,9 @@ AGENTBOX_SIF_DIR=$SIF_DIR python -m torchtitan.rl.actors.monarch.launcher.submit
     --module rl.titan_rl.recipes --config agentbox_smoke_colocated_slurm
 ```
 
+The colocated Slurm recipes set `SLURM_CGROUP_DELEGATE=1` in the launcher env so
+Monarch's worker step gets a delegated cgroup for per-box caps.
+
 Single-host runs use the recipe names without `_slurm` through
 `python -m torchtitan.rl.train --module rl.titan_rl.recipes --config <name>`.
 The 9B recipes are `rl_grpo_qwen35_9b_terminal_bench_agentbox_{standalone,colocated}_slurm`.
@@ -94,10 +100,11 @@ The 9B recipes are `rl_grpo_qwen35_9b_terminal_bench_agentbox_{standalone,coloca
 | Filesystem, `/tmp`, `$HOME`, PIDs, IPC | AgentBox default `--containall` |
 | Writable layer | per-box overlay directory on node-local disk, removed at release |
 | Network | private network namespace; the box's `127.0.0.1:3128` reaches a per-host proxy, nothing else leaves the box |
+| Memory / CPU | per-box cgroup under the Slurm-delegated root: 1.5x the task's declared memory (swap off), the task's declared CPUs |
 | GPUs | none |
 
 ## Known limits
 
 - No egress filtering yet (see [`../README.md`](../README.md#private-network)).
-- No per-box memory or CPU limit in this version.
+- No per-box process limit (no `pids` controller on fair-cw) and no disk quota.
 - Every sandbox command goes through the one service process.

@@ -126,6 +126,7 @@ async def test_reference_solution_is_graded_through_the_service(
     provisioner = TaskProvisioner(
         require_sif=False,
         private_network=False,
+        cgroup=False,
         overlay_root=str(tmp_path / "overlays"),
     )
     handle = await start_container_pool(

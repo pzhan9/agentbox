@@ -7,7 +7,7 @@ directory per RL framework.
 | Path | What it is |
 | --- | --- |
 | `common/build_images.py` | Builds task images (SIFs) from TerminalBench Dockerfiles and TMax `setup.sh`, per architecture |
-| `common/task_provisioner.py`, `common/images.py` | Container pool provisioner: prebuilt SIF per host architecture, per-box overlay, private network (`agentbox.applications.private_network`) |
+| `common/task_provisioner.py`, `common/images.py` | Container pool provisioner: prebuilt SIF per host architecture, per-box overlay, cgroup cap, private network (`agentbox.applications.private_network`) |
 | `common/agentbox_service.sbatch` | A standalone AgentBox container pool (Slurm workers + this provisioner) for one RL run |
 | `common/verifiers_runtime.py` | Verifiers 0.4.1 runtime that leases a container per rollout from the service |
 
@@ -68,8 +68,9 @@ async with await ContainerPoolClient.afrom_env(wait=600) as client:
     await client.arelease_container(ref)
 ```
 
-With `TaskProvisioner` the service turns the task's Docker image name into a box:
-the prebuilt SIF for the host's architecture (and its recorded working directory), a
-writable overlay, and a private network. Run it standalone with `agentbox_service.sbatch`,
+With `TaskProvisioner` the service turns the task's Docker image name and declared
+resources into a box: the prebuilt SIF for the host's architecture (and its recorded
+working directory), a writable overlay, a cgroup capped at the declared CPUs and 1.5x
+the memory, and a private network. Run it standalone with `agentbox_service.sbatch`,
 or inside a Monarch program with `start_container_pool` (TitanRL's colocated
 mode).

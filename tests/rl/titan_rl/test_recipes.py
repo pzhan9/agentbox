@@ -59,6 +59,7 @@ def test_recipe_uses_agentbox(name: str) -> None:
         assert config.actor_system.sif_dir == "/sif"
     if name in SLURM:
         env = config.launcher.env
+        assert ("SLURM_CGROUP_DELEGATE" in env) == ("colocated" in name)
         assert env["AGENTBOX_SIF_DIR"] == "/sif"
         assert env["AGENTBOX_CONTAINER_POOL_FILE"] == "/tmp/run.service.json"
 
@@ -67,3 +68,11 @@ def test_standalone_needs_a_service_file(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.delenv("AGENTBOX_CONTAINER_POOL_FILE")
     with pytest.raises(ValueError, match="AGENTBOX_CONTAINER_POOL_FILE"):
         recipes.agentbox_smoke_standalone()
+
+
+def test_colocated_cgroup_caps_can_be_turned_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert recipes.agentbox_smoke_colocated().actor_system.cgroup is True
+    monkeypatch.setenv("AGENTBOX_CGROUP", "0")
+    assert recipes.agentbox_smoke_colocated().actor_system.cgroup is False

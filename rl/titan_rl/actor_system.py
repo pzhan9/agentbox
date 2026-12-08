@@ -86,6 +86,12 @@ class ColocatedActorSystem(MonarchActorSystem):
         """Root of the SIFs built by ``build_images`` (required)."""
 
         require_sif: bool = True
+        memory_factor: float = 1.5
+        """Box memory cap as a multiple of the task's declared memory."""
+
+        cgroup: bool = True
+        """Cap each box at its task's resources (needs ``SLURM_CGROUP_DELEGATE=1``)."""
+
         private_network: bool = True
         max_containers_per_host: int = 64
         task_pool_capacity: int | None = None
@@ -155,6 +161,8 @@ class ColocatedActorSystem(MonarchActorSystem):
         provisioner = TaskProvisioner(
             sif_dir=c.sif_dir or None,
             require_sif=c.require_sif,
+            memory_factor=c.memory_factor,
+            cgroup=c.cgroup,
             private_network=c.private_network,
         )
         # The service (and its fault hook) first, so a failing AgentBox proc

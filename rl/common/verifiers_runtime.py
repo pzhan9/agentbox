@@ -24,7 +24,7 @@ and Harbor grading stay stock. Per rollout, :class:`AgentBoxBackend`:
 
 1. leases a container for the task's image and declared resources; the
    service's :class:`~rl.common.task_provisioner.TaskProvisioner` picks the
-   prebuilt SIF and adds the overlay and private network,
+   prebuilt SIF and adds the overlay, cgroup cap and private network,
 2. runs the harness and grader commands in it, and
 3. releases it.
 

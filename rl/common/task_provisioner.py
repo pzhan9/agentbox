@@ -23,6 +23,8 @@ name and declared resources) into a sandbox:
 * the task's prebuilt SIF for the host's architecture
   (:func:`rl.common.images.sif_path`) and the workdir recorded next to it;
 * a per-box writable overlay on node-local disk;
+* a cgroup capped at the task's declared CPUs and ``memory_factor`` x memory
+  (needs a delegated cgroup root: ``SLURM_CGROUP_DELEGATE=1``);
 * a private network whose only way out is a forward proxy on the host
   (:class:`agentbox.applications.private_network.PrivateNetwork`, one per host).
 
@@ -48,19 +50,21 @@ from agentbox.applications.container_pool import (
     ProvisionHooks,
 )
 from agentbox.applications.private_network import PrivateNetwork
-from rl.common.images import read_sidecar, sif_path
+from rl.common.images import cgroup_options, read_sidecar, sif_path
 
 logger = logging.getLogger(__name__)
 
 
 class TaskProvisioner(ProvisionHooks):
-    """Prebuilt SIFs, overlays and private networks; see the module.
+    """Prebuilt SIFs, overlays, cgroup caps and private networks; see the module.
 
     Args:
         sif_dir: Root of the SIFs built by ``build_images``; ``None`` pulls
             ``docker://<image>`` on the host.
         require_sif: Fail instead of pulling when a task's SIF is missing.
         overlay_root: Node-local directory for per-box writable overlays.
+        memory_factor: Cgroup memory cap as a multiple of the declared memory.
+        cgroup: Cap each box at its task's resources.
         private_network: Give each box its own network namespace.
         fakeroot: Run boxes with ``--fakeroot``.
     """
@@ -71,6 +75,8 @@ class TaskProvisioner(ProvisionHooks):
         sif_dir: str | None = None,
         require_sif: bool = True,
         overlay_root: str = "/tmp/agentbox-overlays",
+        memory_factor: float = 1.5,
+        cgroup: bool = True,
         private_network: bool = True,
         fakeroot: bool = True,
     ) -> None:
@@ -79,6 +85,8 @@ class TaskProvisioner(ProvisionHooks):
         self.sif_dir = sif_dir
         self.require_sif = require_sif
         self.overlay_root = overlay_root
+        self.memory_factor = memory_factor
+        self.cgroup = cgroup
         self.private_network = private_network
         self.fakeroot = fakeroot
         self._arch = ""
@@ -87,19 +95,40 @@ class TaskProvisioner(ProvisionHooks):
 
     async def setup_host(self, machine: Machine) -> None:
         self._arch = (await machine.arun(["uname", "-m"], check=True)).stdout.strip()
-        # One overlay directory per service and host, removed in teardown_host.
+        if self.cgroup:
+            check = 'test -n "$SLURM_CGROUP_DELEGATED_DIR" && test -w "$SLURM_CGROUP_DELEGATED_DIR"'
+            if (await machine.arun(["sh", "-c", check])).returncode != 0:
+                raise RuntimeError(
+                    "no writable delegated cgroup root on this host: start the "
+                    "workers with SLURM_CGROUP_DELEGATE=1, or set cgroup=False"
+                )
         if self.private_network:
             network = PrivateNetwork(machine)
             await network.__aenter__()
             self._network = network
-        # Created last, so a failed check above leaves nothing behind.
+        # One overlay directory per service and host, removed in teardown_host.
         self._overlays = os.path.join(self.overlay_root, uuid.uuid4().hex[:12])
-        await machine.arun(["mkdir", "-p", self._overlays], check=True)
+        try:
+            await machine.arun(["mkdir", "-p", self._overlays], check=True)
+        except BaseException:
+            # The service doesn't tear down a host whose setup failed.
+            if self._network is not None:
+                await self._network.__aexit__(None, None, None)
+                self._network = None
+            raise
 
     async def prepare(self, machine: Machine, spec: ContainerSpec) -> ContainerPlan:
         image, workdir = await asyncio.to_thread(self._resolve, spec.image)
         overlay = os.path.join(self._overlays, uuid.uuid4().hex[:12])
-        options = ApptainerOptions(fakeroot=self.fakeroot, overlay=[overlay])
+        options = ApptainerOptions(
+            fakeroot=self.fakeroot,
+            overlay=[overlay],
+            cgroup=(
+                cgroup_options(spec.cpus, spec.memory_gb, self.memory_factor)
+                if self.cgroup
+                else None
+            ),
+        )
         env = dict(spec.env)
         if self._network is not None:
             options = self._network.container_options(options)
