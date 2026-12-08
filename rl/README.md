@@ -7,6 +7,9 @@ directory per RL framework.
 | Path | What it is |
 | --- | --- |
 | `common/build_images.py` | Builds task images (SIFs) from TerminalBench Dockerfiles and TMax `setup.sh`, per architecture |
+| `common/task_provisioner.py`, `common/images.py` | Container pool provisioner: prebuilt SIF per host architecture, per-box overlay, private network (`agentbox.applications.private_network`) |
+| `common/agentbox_service.sbatch` | A standalone AgentBox container pool (Slurm workers + this provisioner) for one RL run |
+| `common/verifiers_runtime.py` | Verifiers 0.4.1 runtime that leases a container per rollout from the service |
 
 More frameworks (Miles, prime-rl) are planned. The helpers here use only public
 AgentBox APIs. Run from the repo root (or put it on `PYTHONPATH`) so `rl.*`
@@ -46,3 +49,27 @@ On fair-cw (domain-allowlisted egress) 82 of 89 TerminalBench 2.0 images build; 
 7 failures are blocked downloads (notofonts.github.io, distro.ibiblio.org,
 archive.org), the EOL Debian bullseye-security archive and a deleted GitHub repo.
 All 32 local TMax tasks build on both aarch64 and x86_64.
+
+## Sandbox service
+
+RL frameworks run rollouts in many processes. Instead of every process owning
+AgentBox machines, one AgentBox container pool owns the hosts and the boxes, and
+rollouts lease boxes from it over its REST API (see [container pool README](../src/agentbox/applications/container_pool/README.md)):
+
+```python
+from agentbox.applications.container_pool import ContainerPoolClient, ContainerSpec
+
+# Reads $AGENTBOX_CONTAINER_POOL_FILE.
+async with await ContainerPoolClient.afrom_env(wait=600) as client:
+    ref = await client.aacquire_container(
+        ContainerSpec(image="alexgshaw/fix-git:20251031", cpus=1, memory_gb=2)
+    )
+    result = await ref.arun(["bash", "-lc", "git status"])
+    await client.arelease_container(ref)
+```
+
+With `TaskProvisioner` the service turns the task's Docker image name into a box:
+the prebuilt SIF for the host's architecture (and its recorded working directory), a
+writable overlay, and a private network. Run it standalone with `agentbox_service.sbatch`,
+or inside a Monarch program with `start_container_pool` (TitanRL's colocated
+mode).

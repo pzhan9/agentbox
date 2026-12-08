@@ -34,4 +34,6 @@ MYPYPATH="src:.:examples:examples/harnesses:ci" mypy \
   examples/harnesses/host_llm_bridge.py \
   examples/harnesses/muse_container.py \
   rl/common/build_images.py \
+  rl/common/images.py \
+  rl/common/task_provisioner.py \
   tests/typecheck/target.py
