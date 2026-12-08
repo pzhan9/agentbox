@@ -5,32 +5,39 @@ This example uses AgentBox as the sandbox for every rollout of
 (`torchtitan_recipes/rl/verifiers_terminal_bench.py`). TitanRL runs agents through
 [Verifiers](https://github.com/PrimeIntellect-ai/verifiers) 0.4.1; this example plugs
 in through Verifiers' `CustomRuntimeConfig`, so a recipe only swaps the agent's
-runtime and the rollout worker class. TitanRL itself is unchanged. Shared pieces live in [`../common`](../README.md).
+runtime and the rollout worker class (and, colocated, the actor system). TitanRL
+itself is unchanged. Shared pieces live in [`../common`](../README.md).
 
 Rollout workers lease one box per rollout from an AgentBox container pool
-([container pool README](../../src/agentbox/applications/container_pool/README.md)) over its REST API. The service
-(`rl/common/agentbox_service.sbatch`) runs as its own Slurm job next to the RL job
-(e.g. on CPU nodes): it leases AgentBox workers from a Slurm array and writes its
-URL and token to a service file the RL job reads. The RL job keeps TitanRL's own
-actor system.
+([container pool README](../../src/agentbox/applications/container_pool/README.md)) over its REST API. Deployments:
+
+- **Mode A, standalone service.** `rl/common/agentbox_service.sbatch` runs as its own
+  Slurm job next to the RL job (e.g. on CPU nodes): it leases AgentBox workers from a
+  Slurm array and writes its URL and token to a service file the RL job reads. The
+  RL job keeps TitanRL's own actor system.
+- **Mode B, colocated** (`ColocatedActorSystem`). The service runs inside the RL job
+  over one AgentBox proc per generator host (spawned through Monarch), using the CPUs
+  vLLM leaves idle.
 
 ## Architecture
 
 ```
 RL job (TitanRL controller = Monarch root client)
+ ├─ [mode B] ColocatedActorSystem: AgentBox procs on generator hosts + container pool
  └─ AgentBoxVerifiersRolloutWorker x W
       ├─ model endpoint: Verifiers custom tunnel on <routable ip>:<base+rank>
       └─ Verifiers env (stock) -> agent.runtime = AgentBoxRuntimeConfig
            └─ AgentBoxBackend: one box per rollout, leased over HTTP
 
-AgentBox container pool (its own job)
+AgentBox container pool ([mode A] its own job | [mode B] in the RL job)
  └─ TaskProvisioner per host: prebuilt SIF, overlay, private network
 ```
 
 | File | What it does |
 | --- | --- |
 | `worker.py` | Rollout worker: connects to the service, serves the model endpoint |
-| `wiring.py` | Pure helpers for the above |
+| `actor_system.py` | Mode B: AgentBox procs on generator hosts, the service, its fault hook, stop order |
+| `wiring.py` | Pure helpers shared by the above |
 | `recipes.py` | TitanRL recipes |
 
 ## Prerequisites
@@ -39,13 +46,13 @@ AgentBox container pool (its own job)
 - TitanRL's RL environment (`scripts/install_rl_env.sh` in torchtitan) with
   `torchmonarch==0.8.1`, `verifiers==0.4.1`, `harbor==0.24.0` and this repo installed.
 - Task images built with `rl/common/build_images.py` (see [`../README.md`](../README.md)).
-- AgentBox hosts of another CPU architecture (on fair-cw: aarch64 GPU nodes, x86 CPU
-  nodes) need a venv of that architecture for the service and its workers, and SIFs
+- Mode A on hosts of another CPU architecture (on fair-cw: aarch64 GPU nodes, x86 CPU
+  nodes) needs a venv of that architecture for the service and its workers, and SIFs
   built for it. The RL job only speaks HTTP to the service.
 
 ## Run
 
-Start the service, then the RL job; one service per run.
+Mode A (standalone service): start the service, then the RL job; one service per run.
 
 ```bash
 sbatch --account=<acct> --qos=<qos> \
@@ -58,9 +65,16 @@ AGENTBOX_CONTAINER_POOL_FILE=/shared/run1.service.json python -m torchtitan.rl.a
 Rollout workers wait for the service. The service stops (and removes the file)
 on `scancel`, or after `IDLE_TIMEOUT` seconds without requests once the RL job ends.
 
+Mode B (colocated): one job.
+
+```bash
+AGENTBOX_SIF_DIR=$SIF_DIR python -m torchtitan.rl.actors.monarch.launcher.submit \
+    --module rl.titan_rl.recipes --config agentbox_smoke_colocated_slurm
+```
+
 Single-host runs use the recipe names without `_slurm` through
 `python -m torchtitan.rl.train --module rl.titan_rl.recipes --config <name>`.
-The 9B recipe is `rl_grpo_qwen35_9b_terminal_bench_agentbox_standalone_slurm`.
+The 9B recipes are `rl_grpo_qwen35_9b_terminal_bench_agentbox_{standalone,colocated}_slurm`.
 
 ### Notes for fair-cw-like clusters
 
@@ -86,5 +100,4 @@ The 9B recipe is `rl_grpo_qwen35_9b_terminal_bench_agentbox_standalone_slurm`.
 
 - No egress filtering yet (see [`../README.md`](../README.md#private-network)).
 - No per-box memory or CPU limit in this version.
-- Every sandbox command goes through the one service process; very large runs may
-  need the service's planned per-host sharding.
+- Every sandbox command goes through the one service process.

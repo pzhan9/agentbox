@@ -24,22 +24,25 @@ pytest.importorskip("torchtitan_recipes.rl.verifiers_terminal_bench")
 
 from rl.titan_rl import recipes  # noqa: E402
 
-LOCAL = ["agentbox_smoke_standalone"]
+LOCAL = ["agentbox_smoke_standalone", "agentbox_smoke_colocated"]
 SLURM = [
     "agentbox_smoke_standalone_slurm",
+    "agentbox_smoke_colocated_slurm",
     "rl_grpo_qwen35_9b_terminal_bench_agentbox_standalone_slurm",
+    "rl_grpo_qwen35_9b_terminal_bench_agentbox_colocated_slurm",
 ]
 
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENTBOX_SIF_DIR", "/sif")
     monkeypatch.setenv("AGENTBOX_CONTAINER_POOL_FILE", "/tmp/run.service.json")
-    # Keep the single-host TCP switch out of the test process.
 
 
 @pytest.mark.parametrize("name", LOCAL + SLURM)
 def test_recipe_uses_agentbox(name: str) -> None:
     from rl.common.verifiers_runtime import AgentBoxRuntimeConfig
+    from rl.titan_rl.actor_system import ColocatedActorSystem
     from rl.titan_rl.worker import AgentBoxVerifiersRolloutWorker
     from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 
@@ -47,13 +50,17 @@ def test_recipe_uses_agentbox(name: str) -> None:
     worker = config.rollouter.worker
     assert isinstance(worker, AgentBoxVerifiersRolloutWorker.Config)
     assert isinstance(worker.environment.agent.runtime, AgentBoxRuntimeConfig)
-    assert worker.service_file == "/tmp/run.service.json"
-    assert type(config.actor_system) is MonarchActorSystem.Config
+    if "standalone" in name:
+        assert worker.service_file == "/tmp/run.service.json"
+        assert type(config.actor_system) is MonarchActorSystem.Config
+    else:
+        assert worker.service_file is None
+        assert type(config.actor_system) is ColocatedActorSystem.Config
+        assert config.actor_system.sif_dir == "/sif"
     if name in SLURM:
-        assert (
-            config.launcher.env["AGENTBOX_CONTAINER_POOL_FILE"]
-            == "/tmp/run.service.json"
-        )
+        env = config.launcher.env
+        assert env["AGENTBOX_SIF_DIR"] == "/sif"
+        assert env["AGENTBOX_CONTAINER_POOL_FILE"] == "/tmp/run.service.json"
 
 
 def test_standalone_needs_a_service_file(monkeypatch: pytest.MonkeyPatch) -> None:

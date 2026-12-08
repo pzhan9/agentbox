@@ -15,20 +15,72 @@
 
 """Wiring between TitanRL's actors and AgentBox that doesn't need TitanRL.
 
-:mod:`rl.titan_rl.worker` subclasses a TitanRL class, so it imports TitanRL.
-The decisions it makes live here, so they can be tested without it:
+:mod:`rl.titan_rl.worker` and :mod:`rl.titan_rl.actor_system` subclass TitanRL
+classes, so they import TitanRL. The decisions they make live here, so they can
+be tested without it:
 
+* :func:`host_slices`: one single-proc slice per host of the AgentBox proc
+  meshes, the hosts of the colocated container pool.
 * :func:`interception_for_rank`: the Verifiers interception server each
   rollout worker runs, reachable from boxes on other hosts.
+* :func:`unique_by_identity`: TitanRL hands generators that share a node the
+  same ``HostMesh`` object; AgentBox procs go on each node once.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any
+from collections.abc import Iterable, Sequence
+from typing import Any, TypeVar
 
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+#: Name of the AgentBox proc meshes; ``agentbox_``-prefixed, so AgentBox's
+#: failure filters (``is_agentbox_failure``) recognize them.
+AGENTBOX_PROCS = "agentbox_procs_titanrl"
+
+
+def unique_by_identity(items: Iterable[T]) -> list[T]:
+    """Drop repeats of the same object, keeping first-seen order."""
+    seen: set[int] = set()
+    out: list[T] = []
+    for item in items:
+        if id(item) not in seen:
+            seen.add(id(item))
+            out.append(item)
+    return out
+
+
+def host_slices(meshes: Sequence[Any]) -> list[Any]:
+    """One single-proc slice per host of meshes spawned with one proc per host.
+
+    Each mesh has two dimensions, hosts then procs (``HostMesh.spawn_procs(
+    per_host={"procs": 1})``), or only procs for a single host
+    (``this_host()``).
+    """
+    slices: list[Any] = []
+    for mesh in meshes:
+        extent = dict(mesh.extent)
+        if len(extent) == 1:
+            ((proc_dim, num_procs),) = extent.items()
+            host_dim, num_hosts = None, 1
+        elif len(extent) == 2:
+            (host_dim, num_hosts), (proc_dim, num_procs) = extent.items()
+        else:
+            raise ValueError(
+                f"expected a (hosts, procs) or (procs,) proc mesh, got extent {extent}"
+            )
+        if num_procs != 1:
+            raise ValueError(f"expected one AgentBox proc per host, got {num_procs}")
+        for host in range(num_hosts):
+            coords = (
+                {proc_dim: 0} if host_dim is None else {host_dim: host, proc_dim: 0}
+            )
+            slices.append(mesh.slice(**coords))
+    return slices
 
 
 def interception_for_rank(
